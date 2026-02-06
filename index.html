@@ -1,0 +1,332 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>단일 이미지 Depth 추정 구현 예시 (DA2/DA3 Small) — 캘리브레이션·샘플링·비교</title>
+  <style>
+    :root {
+      --text:#111;
+      --muted:#555;
+      --line:#d9d9d9;
+      --bg:#fff;
+      --codebg:#f6f7f9;
+      --accent:#0b57d0;
+    }
+    html,body{ background:var(--bg); color:var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans KR", Arial, sans-serif; line-height:1.55; }
+    body{ margin:0; }
+    .page{ max-width: 980px; margin: 0 auto; padding: 40px 28px 80px; }
+    h1,h2,h3{ line-height:1.25; margin: 1.1em 0 .4em; }
+    h1{ font-size: 28px; letter-spacing:-0.3px; }
+    h2{ font-size: 22px; border-top:1px solid var(--line); padding-top:18px; }
+    h3{ font-size: 17px; }
+    p{ margin: .55em 0; }
+    .muted{ color:var(--muted); }
+    .small{ font-size: 12.5px; }
+    .meta{ border:1px solid var(--line); border-radius:12px; padding:16px 16px; background:#fbfbfc; }
+    .grid2{ display:grid; grid-template-columns: 1fr 1fr; gap:14px; }
+    .callout{ border-left:4px solid var(--accent); padding:10px 14px; background:#f3f7ff; border-radius:10px; }
+    .tbl{ width:100%; border-collapse:collapse; margin:.6em 0 1.2em; font-size: 14px; }
+    .tbl th,.tbl td{ border:1px solid var(--line); padding:10px 10px; vertical-align:top; }
+    .tbl th{ background:#f5f6f8; text-align:left; }
+    .hr{ height:1px; background:var(--line); margin: 24px 0; }
+    code, pre{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Noto Sans Mono", monospace; }
+    pre{ background:var(--codebg); padding:12px 12px; border-radius:10px; overflow:auto; border:1px solid #e6e8ee; }
+    .toc a{ color:inherit; text-decoration:none; }
+    .toc a:hover{ color:var(--accent); text-decoration:underline; }
+    .badge{ display:inline-block; border:1px solid var(--line); border-radius:999px; padding:2px 10px; font-size:12px; color:var(--muted); background:#fff; }
+    .kpi{ border:1px solid var(--line); border-radius:12px; padding:14px; background:#fff; }
+    .kpi .v{ font-size:22px; font-weight:700; margin-top:4px; }
+    .kpi .l{ color:var(--muted); font-size:12.5px; }
+    .print-note{ display:none; }
+    @media print {
+      .page{ max-width:none; padding: 18mm 16mm; }
+      a{ color:inherit; text-decoration:none; }
+      .print-note{ display:block; }
+    }
+  </style>
+</head>
+<body>
+  <div class="page">
+    <div class="print-note small muted">
+      본 문서는 업로드하신 블로그 템플릿의 스타일(레이아웃/타이포/표/갤러리)을 유지해,
+      DA2·DA3(Small) 단일 이미지 depth 측정 구현 및 비교 내용을 정리한 HTML 초안이다.
+    </div>
+
+    <h1>단일 이미지 Depth 추정 구현 예시 (DA2 Small / DA3 Small)</h1>
+    <p class="muted">— 로컬(CPU) 환경 제약에서의 구현 이유, 상대 depth → 실제거리(mm) 변환(캘리브레이션), 5×5 샘플링 안정화, 웹 시현, DA2 vs DA3 결과 비교, DA3 성능 근거(논문 수치) —</p>
+
+    <div class="meta">
+      <div class="grid2">
+        <div>
+          <div class="small muted">구현 환경 요약</div>
+          <table class="tbl" style="margin:8px 0 0;">
+            <tr><th style="width:180px;">실행 환경</th><td>CPU-only (내장그래픽 128MB 수준)</td></tr>
+            <tr><th>사용 모델</th><td>Depth Anything V2 (Small), Depth Anything V3 (Small)</td></tr>
+            <tr><th>선정 이유</th><td>로컬 환경에서 테스트 가능한 경량 모델 + 공정 비교</td></tr>
+            <tr><th>테스트 방식</th><td>웹 UI에서 이미지 업로드 → 클릭으로 depth 샘플링 → 캘리브레이션 적용해 mm 산출</td></tr>
+          </table>
+        </div>
+        <div>
+          <div class="small muted">핵심 키워드</div>
+          <div style="margin-top:10px; display:flex; flex-wrap:wrap; gap:8px;">
+            <span class="badge">Monocular Depth</span>
+            <span class="badge">Calibration</span>
+            <span class="badge">Scale</span>
+            <span class="badge">5×5 Sampling</span>
+            <span class="badge">CPU Inference</span>
+            <span class="badge">DA2 vs DA3</span>
+          </div>
+          <div class="hr"></div>
+          <p class="small muted">
+            목표는 “픽셀 단위 depth map의 시각 품질”보다,
+            클릭 지점(또는 관심 영역)의 depth를 <b>mm 단위 거리</b>로 안정적으로 해석하는 파이프라인을 만들고,
+            동일 조건에서 DA2/DA3의 차이를 수치로 비교하는 것이다.
+          </p>
+        </div>
+      </div>
+    </div>
+
+    <h2>1. 개요 : DA2, DA3 small로 구현예시를 한 이유 (로컬 환경 기준)</h2>
+    <ul>
+      <li><b>GPU 메모리 제약</b>: 내장 그래픽(128MB) 환경에서 Large 계열 추론이 어려워, 실시간 테스트가 가능한 <b>Small</b>을 선택했다.</li>
+      <li><b>공정 비교</b>: 동일 UI/전처리/샘플링/캘리브레이션 파이프라인을 적용해, 모델 차이가 결과에 미치는 영향을 직접 관찰했다.</li>
+      <li><b>현장 재현성</b>: CPU-only에서도 누구나 동일 절차로 재현 가능한 형태로 구현했다.</li>
+    </ul>
+
+    <div class="callout">
+      <b>포인트</b><br/>
+      단일 이미지 depth에서는 모델마다 <b>절대 스케일</b>이 흔들릴 수 있다. 따라서 실측 비교를 위해서는 “raw depth”를 그대로 쓰기보다,
+      캘리브레이션(스케일 보정)과 샘플링 안정화(5×5 평균 등)를 포함한 파이프라인이 필요하다.
+    </div>
+
+    <h2>2. 캘리브레이션 : 상대 depth → 실제거리 (mm) 변환 과정</h2>
+    <p>
+      모델이 출력하는 depth는 일반적으로 <b>상대값</b>이므로, 클릭 지점의 depth 값을 실제 거리(mm)로 해석하기 위해
+      기준 거리에서 스케일 상수 <b>C</b>를 계산한다.
+    </p>
+
+    <h3>2.1 수식</h3>
+    <pre><code>Distance(mm) = C × depth_value
+
+(캘리브레이션 시)
+C = known_distance(mm) / depth_ref</code></pre>
+
+    <h3>2.2 동작 흐름</h3>
+    <pre><code>1) 사용자가 기준점 클릭 → depth_ref (클릭 지점의 depth 샘플링 값)
+2) 사용자가 실제 거리 known_distance(mm) 입력
+3) C = known_distance / depth_ref 계산
+4) 임의 지점 클릭 → depth_new 추출
+5) distance(mm) = C × depth_new 로 거리 산출</code></pre>
+
+    <h2>3. 5X5 영역 평균 샘플링 : 클릭 기반 depth 값 안정화</h2>
+    <p>
+      단일 픽셀의 depth는 경계/노이즈에 민감할 수 있다. 따라서 클릭 좌표 주변 <b>5×5 영역 평균</b>을 raw 값으로 사용해
+      클릭 기반 결과를 안정화한다.
+    </p>
+
+    <pre><code>depth_value = mean(depth_map[y-2:y+2, x-2:x+2])  // 총 25 픽셀 평균</code></pre>
+
+    <h2>4. 구현 웹 환경 테스트 시현</h2>
+    <p class="muted">
+      아래는 테스트한 14장의 이미지 결과다. DA2/DA3 각각 7장씩 사용한다.
+    </p>
+
+    <h3>4.1 DA2 (1~7)</h3>
+<p><b>1. 웹 실행 시 초기화면</b></p>
+<p>
+  <img src="./assets/images/1.png" alt="시현 이미지 01" style="max-width:100%; height:auto;" />
+</p>
+<p class="small muted">초기 상태로 캘리브레이션 전 UI를 보여준다.</p>
+
+<p><b>2. 캘리브레이션 기준점 선택 및 실제 거리 입력</b></p>
+<p>
+  <img src="./assets/images/2.png" alt="시현 이미지 02" style="max-width:100%; height:auto;" />
+</p>
+<p class="small muted">기준 물체를 클릭하고 실제 mm를 입력한다.</p>
+
+<p><b>3. 캘리브레이션 완료 후 실제 거리 자동 반영</b></p>
+<p>
+  <img src="./assets/images/3.png" alt="시현 이미지 03" style="max-width:100%; height:auto;" />
+</p>
+<p class="small muted">이후 클릭부터 자동 환산된다.</p>
+
+<p><b>4. 400mm 떨어진 물체 측정</b></p>
+<p>
+  <img src="./assets/images/4.png" alt="시현 이미지 04" style="max-width:100%; height:auto;" />
+</p>
+<p class="small muted">중거리 측정 예시.</p>
+
+<p><b>5. 300mm 떨어진 물체 측정</b></p>
+<p>
+  <img src="./assets/images/5.png" alt="시현 이미지 05" style="max-width:100%; height:auto;" />
+</p>
+<p class="small muted">중거리 측정 예시.</p>
+
+<p><b>6. 200mm 떨어진 물체 측정</b></p>
+<p>
+  <img src="./assets/images/6.png" alt="시현 이미지 06" style="max-width:100%; height:auto;" />
+</p>
+<p class="small muted">근중거리 측정 예시.</p>
+
+<p><b>7. 100mm 떨어진 물체 측정</b></p>
+<p>
+  <img src="./assets/images/7.png" alt="시현 이미지 07" style="max-width:100%; height:auto;" />
+</p>
+<p class="small muted">근거리 오차 증가 구간.</p>
+
+<h3>4.2 DA3 (8~14)</h3>
+
+<p><b>8. 웹 실행 시 초기화면</b></p>
+<p>
+  <img src="./assets/images/8.png" alt="시현 이미지 08" style="max-width:100%; height:auto;" />
+</p>
+<p class="small muted">초기 상태로 캘리브레이션 전 UI를 보여준다.</p>
+
+<p><b>9. 캘리브레이션 기준점 선택 및 실제 거리 입력</b></p>
+<p>
+  <img src="./assets/images/9.png" alt="시현 이미지 09" style="max-width:100%; height:auto;" />
+</p>
+<p class="small muted">기준 물체를 클릭하고 실제 mm를 입력한다.</p>
+
+<p><b>10. 캘리브레이션 완료 후 실제 거리 자동 반영</b></p>
+<p>
+  <img src="./assets/images/10.png" alt="시현 이미지 10" style="max-width:100%; height:auto;" />
+</p>
+<p class="small muted">이후 클릭부터 자동 환산된다.</p>
+
+<p><b>11. 400mm 떨어진 물체 측정</b></p>
+<p>
+  <img src="./assets/images/11.png" alt="시현 이미지 11" style="max-width:100%; height:auto;" />
+</p>
+<p class="small muted">중거리 측정 예시.</p>
+
+<p><b>12. 300mm 떨어진 물체 측정</b></p>
+<p>
+  <img src="./assets/images/12.png" alt="시현 이미지 12" style="max-width:100%; height:auto;" />
+</p>
+<p class="small muted">중거리 측정 예시.</p>
+
+<p><b>13. 200mm 떨어진 물체 측정</b></p>
+<p>
+  <img src="./assets/images/13.png" alt="시현 이미지 13" style="max-width:100%; height:auto;" />
+</p>
+<p class="small muted">근중거리 측정 예시.</p>
+
+<p><b>14. 100mm 떨어진 물체 측정</b></p>
+<p>
+  <img src="./assets/images/14.png" alt="시현 이미지 14" style="max-width:100%; height:auto;" />
+</p>
+<p class="small muted">근거리 오차 증가 구간.</p>
+
+
+<h2>5. DA2 vs. DA3 결과 값 비교</h2>
+    <p>
+      아래 표는 실제 테스트 결과를 기반으로, <b>실제 거리(mm)</b>와 <b>예측 거리(mm)</b>의 차이(절대 오차)와 오차율을 계산한 것이다.
+      오차율은 <code>|예측-실제| / 실제 × 100</code>으로 산출했다.
+    </p>
+
+    <table class="tbl">
+      <tr>
+        <th style="width:120px;">실제(mm)</th>
+        <th style="width:120px;">DA2 예측(mm)</th>
+        <th style="width:120px;">DA2 오차(mm)</th>
+        <th style="width:120px;">DA2 오차율</th>
+        <th style="width:120px;">DA3 예측(mm)</th>
+        <th style="width:120px;">DA3 오차(mm)</th>
+        <th style="width:120px;">DA3 오차율</th>
+      </tr>
+<tr><td>500</td><td>500</td><td>0</td><td>0.00%</td><td>498</td><td>2</td><td>0.40%</td></tr>
+<tr><td>400</td><td>399</td><td>1</td><td>0.25%</td><td>401</td><td>1</td><td>0.25%</td></tr>
+<tr><td>300</td><td>305</td><td>5</td><td>1.67%</td><td>299</td><td>1</td><td>0.33%</td></tr>
+<tr><td>200</td><td>199</td><td>1</td><td>0.50%</td><td>200</td><td>0</td><td>0.00%</td></tr>
+<tr><td>100</td><td>113</td><td>13</td><td>13.00%</td><td>123</td><td>23</td><td>23.00%</td></tr>
+    </table>
+
+    <div class="callout">
+      <b>관찰</b><br/>
+      200~400mm 구간에서는 두 모델 모두 오차가 작았고, 일부 구간에서는 DA3가 더 작은 오차율을 보였다.
+      다만 100mm 근거리에서는 두 모델 모두 오차가 증가했는데, 이는 단안 depth의 근거리 비선형/초점/렌즈 영향이 커지는 구간이기 때문이다.
+    </div>
+
+    <h3>5.1 정확한 수치 측정을 제한하는 환경 변수</h3>
+    <p>
+      단일 이미지 기반 depth 추정은 절대 거리를 직접 관측하는 방식이 아니기 때문에,
+      아래와 같은 환경 변수에 의해 측정 정확도가 제한될 수 있다.
+    </p>
+
+    <table class="tbl">
+      <tr><th style="width:220px;">구분</th><th>환경 변수</th></tr>
+      <tr>
+        <td><b>카메라/광학</b></td>
+        <td>
+          초점거리(Focal Length) 및 내부 파라미터 미정, 렌즈 왜곡(distortion) 미보정, 촬영 각도 변화(정면이 아닌 경우)
+        </td>
+      </tr>
+      <tr>
+        <td><b>장면 특성</b></td>
+        <td>
+          저텍스처(단색) 영역, 경계(edge) 부근의 깊이 불연속, 반사/유광/투명 재질(유리·금속 등)로 인한 왜곡
+        </td>
+      </tr>
+      <tr>
+        <td><b>거리/스케일</b></td>
+        <td>
+          매우 가까운 거리(근접 구간)에서 상대 오차 증가, 캘리브레이션 기준 거리와 크게 다른 구간에서 스케일 보정 한계 노출
+        </td>
+      </tr>
+      <tr>
+        <td><b>모델/도메인</b></td>
+        <td>
+          단안(monocular) 구조 특성상 절대 거리 단서 부족, 학습 데이터 분포와 다른 조명/배경/실내·실외 환경에서 일반화 오차 발생
+        </td>
+      </tr>
+    </table>
+
+    <p class="small muted">
+      ※ 위 항목들은 “오차의 원인”이라기보다, 단일 이미지 기반 depth 측정이 <b>정밀 계측(㎜급)</b>으로 확장되기 어려운
+      현실적인 제약 조건을 정리한 것이다.
+    </p>
+
+
+
+    
+
+
+<h2 id="ch5">6) DA3가 DA2 대비 단일 이미지 depth에서 더 나은 근거(논문 수치)</h2>
+    <p>
+      위 구현 예시는 DA2(V2 Small)를 사용했지만, “완벽한 조건”에서 단일 이미지 depth 자체의 품질(상대 구조/일관성)을 높이고 싶다면
+      DA3가 DA2 대비 더 높은 성능을 보인다는 근거가 논문 표로 제시되어 있다.
+    </p>
+
+    <h3>6.1 DA3 논문: Monocular student depth 비교(Table 10)</h3>
+    <p class="muted small">
+      아래는 DA3 논문에서 단일 이미지(monocular) 조건의 <b>student 모델</b>을 기준으로 DA2와 DA3를 비교한 수치(점수)이다.
+      (지표 정의는 논문 본문/표를 따르며, 절대거리(mm) 오차가 아니라 단일 이미지 depth 품질 비교를 위한 벤치마크 점수이다.)
+    </p>
+
+    <table class="tbl">
+      <tr>
+        <th style="width:220px;">Benchmark</th>
+        <th style="width:120px;">DA2</th>
+        <th style="width:120px;">DA3</th>
+        <th>개선폭</th>
+      </tr>
+      <tr><td>KITTI</td><td>94.6</td><td><b>97.1</b></td><td>+2.5p</td></tr>
+      <tr><td>NYU</td><td>97.9</td><td><b>98.0</b></td><td>+0.1p</td></tr>
+      <tr><td>Sintel</td><td>77.2</td><td><b>82.3</b></td><td>+5.1p</td></tr>
+      <tr><td>ETH3D</td><td>86.5</td><td><b>98.8</b></td><td>+12.3p</td></tr>
+      <tr><td>DIODE</td><td>95.2</td><td><b>96.5</b></td><td>+1.3p</td></tr>
+    </table>
+
+    <h3>참고 링크</h3>
+    <ul>
+      <li>DA3: <a href="https://arxiv.org/html/2511.10647v1">https://arxiv.org/html/2511.10647v1</a></li>
+      <li>DA2: <a href="https://ar5iv.org/html/2406.09414v2">https://ar5iv.org/html/2406.09414v2</a></li>
+    </ul>
+
+    <div class="hr"></div>
+    <p class="small muted">끝.</p>
+  </div>
+</body>
+</html>
